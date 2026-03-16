@@ -2,81 +2,55 @@
 # -*- coding: utf-8 -*-
 """
 ================================================================================
-RaceSegNet: Novel Architecture for Race-Specific Facial Component Segmentation
+M2PHFE: Multi-scale Multi-Pathway Hierarchical Feature Extraction
+for Race-Aware Facial Component Parsing
 ================================================================================
-PHASE 1 FIXED VERSION
-================================================================================
 
-FIXES APPLIED:
---------------
-GAP #1 FIX  AdaptiveComponentAttention race modulation now ACTIVE
-    PROBLEM:  ProgressiveDecoder used nn.Sequential to wrap
-              AdaptiveComponentAttention. nn.Sequential only supports
-              forward(x)  a single tensor. AdaptiveComponentAttention
-              needs forward(x, race_features). race_features was silently
-              dropped on every call. self.race_modulation (Linear ? ReLU
-              ? Linear ? Sigmoid) received ZERO gradient for all 100 epochs.
+Architecture Overview
+---------------------
+M2PHFE is a fully convolutional segmentation network designed for
+race-conditioned facial component parsing. The model decomposes the
+prediction task into three concurrent pathways that are fused
+hierarchically before progressive decoding:
 
-    FIX:      Replaced nn.Sequential blocks with RaceAwareDecoderBlock 
-              a proper nn.Module subclass whose forward(x, race_probs)
-              explicitly passes race_probs into AdaptiveComponentAttention.
-              race_modulation is now ACTIVE at all four decoder scales.
+  (i)   A multi-scale feature pyramid that extracts semantically rich
+        representations at four spatial resolutions.
+  (ii)  A race-aware encoder that produces a compact race probability
+        distribution and a continuous race embedding from the input image.
+  (iii) A multi-scale component encoder that captures fine-grained
+        structural detail of facial constituents at full input resolution.
 
-GAP #2 FIX  ComponentFeatureEncoder output now USED
-    PROBLEM:  RaceSegNet.forward() computed:
-                  comp_feat = self.component_encoder(x)
-              and then discarded it. ~1.4M parameters (scale1, scale2,
-              scale3, fusion) received ZERO gradient. DDP required
-              find_unused_parameters=True because of this dead path.
+Hierarchical gated fusion integrates the race embedding into each pyramid
+scale, producing race-conditioned feature maps that are decoded by a
+progressive upsampling decoder. Race modulation is applied at every
+decoder stage through an adaptive dual-path attention mechanism.
+Deep supervision via auxiliary prediction heads at 1/16 and 1/8 scales
+further regularises training.
 
-    FIX:      comp_feat is now passed into ProgressiveDecoder and fused
-              at the H/2 scale via ComponentSkipFusion  a new module that
-              downsamples comp_feat (H?H/2), concatenates with decoder
-              features [B,64,H/2], and projects back to [B,64,H/2].
-              All ComponentFeatureEncoder parameters are now fully active.
-
-NEW MODULES (2):
+Module Inventory
 ----------------
-    RaceAwareDecoderBlock    replaces _make_upsample_block factory method
-                              same 3 ops (Conv?Attn?Conv) but forward(x, race_probs)
-    ComponentSkipFusion      fuses comp_feat skip connection into decoder at H/2
+  ConvBNReLU                 Standard convolution building block
+  DepthwiseSeparableConv     Lightweight depthwise-separable convolution
+  ResidualBlock              Residual learning block with optional downsampling
+  ChannelAttentionModule     CBAM-style dual-pool channel attention
+  SpatialAttentionModule     CBAM-style spatial attention
+  DualPathAttentionModule    Channel + spatial + race-modulation attention
+  RaceGuidedDecoderBlock     Decoder block with explicit race conditioning
+  MultiPathSkipFusion        Skip-connection fusion from component pathway
+  MultiScalePyramidExtractor Shared backbone; produces four-scale feature maps
+  RaceAwareEncoder           Race-discriminative global feature encoder
+  MultiScaleComponentEncoder Parallel multi-kernel fine-detail encoder
+  HierarchicalGatedFusion    Gated race-pyramid fusion at a single scale
+  ProgressiveSegDecoder      Four-stage progressive upsampling decoder
+  M2PHFE                     Full M2PHFE segmentation network
 
-UNCHANGED MODULES (10):
------------------------
-    ConvBNReLU, DepthwiseSeparableConv, ResidualBlock,
-    RaceAwareChannelAttention, ComponentSpatialAttention,
-    AdaptiveComponentAttention, MultiScalePyramid,
-    RaceFeatureEncoder, ComponentFeatureEncoder,
-    HierarchicalRaceComponentFusion
-
-MODIFIED MODULES (3):
----------------------
-    ProgressiveDecoder       uses RaceAwareDecoderBlock, accepts comp_feat
-    RaceSegNet               passes comp_feat to decoder
-    racesegnet_base          unchanged logic, unchanged signature
-
-TRAINING SCRIPT CHANGE REQUIRED:
----------------------------------
-    In train.py, change DDP init to:
-        find_unused_parameters=False
-    All parameters now participate in forward  True is no longer needed.
-
-ARCHITECTURE SUMMARY:
----------------------
-    Input               : [B, 3,    H,    W   ]
-    feat2  (stage1)     : [B, 128,  H/2,  W/2 ]
-    feat4  (stage2)     : [B, 256,  H/4,  W/4 ]
-    feat8  (stage3)     : [B, 512,  H/8,  W/8 ]
-    feat16 (stage4)     : [B, 1024, H/16, W/16]
-    comp_feat           : [B, 128,  H,    W   ]  ? 3-scale component features
-    race_probs          : [B, num_races         ]  ? race distribution
-    fused16             : [B, 512,  H/16, W/16]
-    fused8              : [B, 256,  H/8,  W/8 ]
-    fused4              : [B, 128,  H/4,  W/4 ]
-    fused2              : [B, 64,   H/2,  W/2 ]
-    decoder out         : [B, num_classes, H,  W   ]  (after interpolation)
-    aux16               : [B, num_classes, H,  W   ]
-    aux8                : [B, num_classes, H,  W   ]
+Class Label Convention
+----------------------
+  Classes 0 – 54  : race-specific facial components (R races × K components)
+                    label c = r · K + k  for race r ∈ {0,…,R−1},
+                    component k ∈ {0,…,K−1}
+  Class 55        : background
+  Total           : C = R · K + 1 = 56 (default: R=5, K=11)
 ================================================================================
 """
 
@@ -88,13 +62,29 @@ import math
 
 
 # ============================================================================
-# SECTION 1  Core Building Blocks (all unchanged from original)
+# SECTION 1  Core Building Blocks
 # ============================================================================
 
 class ConvBNReLU(nn.Module):
     """
-    Standard convolution block: Conv2d ? BatchNorm2d ? ReLU
-    Used throughout the entire architecture as the atomic building block.
+    Atomic convolution block: Conv2d → BatchNorm2d → ReLU.
+
+    Serves as the elementary feature transformation unit throughout M2PHFE.
+    All convolutional layers in the network are composed from this block
+    unless a specific variant (depthwise-separable, residual) is required.
+
+    Args:
+        in_channels  (int): Number of input feature channels.
+        out_channels (int): Number of output feature channels.
+        kernel_size  (int): Convolution kernel size. Default: 3.
+        stride       (int): Convolution stride. Default: 1.
+        padding      (int): Zero-padding added to input borders. Default: 1.
+        dilation     (int): Dilation factor for the convolution. Default: 1.
+        groups       (int): Number of blocked connections. Default: 1.
+
+    Returns:
+        torch.Tensor: Shape identical to the spatially-transformed input,
+                      with ``out_channels`` channels.
     """
 
     def __init__(self, in_channels: int, out_channels: int,
@@ -114,9 +104,25 @@ class ConvBNReLU(nn.Module):
 
 class DepthwiseSeparableConv(nn.Module):
     """
-    Efficient depthwise separable convolution:
-        depthwise  (groups=in_channels) ? pointwise (1×1) ? BN ? ReLU
-    Used in ComponentFeatureEncoder for lightweight multi-scale feature extraction.
+    Depthwise-separable convolution: depthwise → pointwise → BN → ReLU.
+
+    Factorises a standard convolution into a channel-wise spatial filter
+    (depthwise, groups = C_in) followed by a 1×1 channel mixer (pointwise),
+    reducing the parameter count by a factor of approximately 1/C_in + 1/k²
+    relative to a full convolution of equal capacity.
+
+    Employed within ``MultiScaleComponentEncoder`` to extract multi-kernel
+    component features at minimal computational cost.
+
+    Args:
+        in_channels  (int): Number of input feature channels.
+        out_channels (int): Number of output feature channels.
+        kernel_size  (int): Depthwise kernel size. Default: 3.
+        stride       (int): Stride of the depthwise convolution. Default: 1.
+        padding      (int): Padding for the depthwise convolution. Default: 1.
+
+    Returns:
+        torch.Tensor: Feature map with shape (B, out_channels, H', W').
     """
 
     def __init__(self, in_channels: int, out_channels: int,
@@ -139,10 +145,24 @@ class DepthwiseSeparableConv(nn.Module):
 
 class ResidualBlock(nn.Module):
     """
-    Standard residual block with optional downsampling shortcut.
-    stride=2 ? spatial downsampling + channel expansion
-    stride=1 ? same spatial size, optional channel change
-    Used in MultiScalePyramid stages 14.
+    Pre-activated residual block with optional projection shortcut.
+
+    Implements the building unit
+
+        F(x) = ReLU( Conv–BN–ReLU–Conv–BN(x) + shortcut(x) ),
+
+    where ``shortcut`` is an identity map when the spatial resolution and
+    channel dimensionality are preserved (stride=1, C_in=C_out), or a
+    strided 1×1 projection otherwise.
+
+    Setting stride=2 simultaneously halves the spatial resolution and
+    doubles the channel count, implementing the transition between
+    pyramid stages in ``MultiScalePyramidExtractor``.
+
+    Args:
+        in_channels  (int): Number of input channels.
+        out_channels (int): Number of output channels.
+        stride       (int): Stride of the first convolution. Default: 1.
     """
 
     def __init__(self, in_channels: int, out_channels: int, stride: int = 1):
@@ -169,15 +189,24 @@ class ResidualBlock(nn.Module):
 
 
 # ============================================================================
-# SECTION 2  Attention Modules (all unchanged from original)
+# SECTION 2  Attention Modules
 # ============================================================================
 
-class RaceAwareChannelAttention(nn.Module):
+class ChannelAttentionModule(nn.Module):
     """
-    Dual-path channel attention (CBAM-style):
-        avg_pool + max_pool ? shared FC ? sigmoid ? scale channels
-    Captures which channels are most informative for the current face region.
-    Used inside AdaptiveComponentAttention.
+    Dual-pooling channel attention (CBAM-style) [Woo et al., ECCV 2018].
+
+    Given feature map X ∈ ℝ^{B×C×H×W}, a channel descriptor is computed
+    as the element-wise sum of average- and max-pooled excitations:
+
+        M_c(X) = σ( MLP(AvgPool(X)) + MLP(MaxPool(X)) )  ∈ ℝ^{B×C×1×1},
+
+    where MLP denotes a two-layer bottleneck (reduction ratio r) shared
+    between both pooling branches.  The output is X ⊙ M_c(X).
+
+    Args:
+        channels  (int): Number of input/output channels C.
+        reduction (int): Bottleneck reduction ratio r. Default: 16.
     """
 
     def __init__(self, channels: int, reduction: int = 16):
@@ -198,12 +227,23 @@ class RaceAwareChannelAttention(nn.Module):
         return x * attention
 
 
-class ComponentSpatialAttention(nn.Module):
+class SpatialAttentionModule(nn.Module):
     """
-    Spatial attention for component localization (CBAM-style):
-        avg + max along channel dim ? concat ? conv ? sigmoid ? scale spatially
-    Focuses the decoder on relevant spatial regions for each component.
-    Used inside AdaptiveComponentAttention.
+    Spatial attention for component localisation (CBAM-style) [Woo et al., ECCV 2018].
+
+    A spatial descriptor is constructed by channel-wise average and max
+    pooling, concatenated along the channel axis and convolved with a
+    single k×k filter:
+
+        M_s(X) = σ( Conv_{k×k}( [AvgPool_C(X); MaxPool_C(X)] ) )  ∈ ℝ^{B×1×H×W},
+
+    where [·;·] denotes concatenation along dim=1.  The output is X ⊙ M_s(X).
+
+    Provides the network with explicit spatial selectivity for localising
+    individual facial components within each decoder feature map.
+
+    Args:
+        kernel_size (int): Spatial convolution kernel size k. Default: 7.
     """
 
     def __init__(self, kernel_size: int = 7):
@@ -220,38 +260,47 @@ class ComponentSpatialAttention(nn.Module):
         return x * attention
 
 
-class AdaptiveComponentAttention(nn.Module):
+class DualPathAttentionModule(nn.Module):
     """
-    Three-stage adaptive attention:
-        1. Channel attention  (RaceAwareChannelAttention)
-        2. Spatial attention  (ComponentSpatialAttention)
-        3. Race modulation    (Linear ? ReLU ? Linear ? Sigmoid)
+    Adaptive dual-path attention with race modulation.
 
-    GAP #1 FIX  Stage 3 (race modulation) was permanently inactive.
-    ------------------------------------------------------------------
-    BEFORE: This module was placed inside nn.Sequential in ProgressiveDecoder.
-            nn.Sequential only calls forward(x)  one argument.
-            race_features was never passed ? self.race_modulation received
-            zero gradient across all training epochs.
+    Applies three successive attention transformations to an intermediate
+    feature map F ∈ ℝ^{B×C×H×W}:
 
-    AFTER:  This module is called inside RaceAwareDecoderBlock.forward()
-            which explicitly calls self.attn(x, race_probs).
-            All three stages are now active and receive gradients.
+        Stage 1 — Channel attention:
+            F_1 = ChannelAttentionModule(F)
 
-    ARGS:
-        x             : [B, channels, H, W]
-        race_features : [B, num_races]  (race probability distribution)
+        Stage 2 — Spatial attention:
+            F_2 = SpatialAttentionModule(F_1)
 
-    RETURNS:
-        [B, channels, H, W]   spatially and channel-wise refined features
+        Stage 3 — Race modulation:
+            g_r = σ( W_2 · ReLU( W_1 · p_r ) )  ∈ ℝ^{B×C},
+            F_3 = F_2 ⊙ g_r,
+
+    where p_r ∈ ℝ^{B×R} is the race probability distribution produced by
+    ``RaceAwareEncoder``, W_1 ∈ ℝ^{C×R}, and W_2 ∈ ℝ^{C×C}.
+
+    When ``race_features`` is None, Stage 3 is bypassed and F_2 is
+    returned directly (inference-time flexibility).
+
+    Args:
+        channels   (int): Feature channel count C.
+        num_races  (int): Dimensionality of the race distribution R.
+                          Default: 5.
+
+    Args (forward):
+        x             (Tensor): Feature map F ∈ ℝ^{B×C×H×W}.
+        race_features (Tensor): Race probabilities p_r ∈ ℝ^{B×R}, or None.
+
+    Returns:
+        Tensor: Attended features F_3 ∈ ℝ^{B×C×H×W}.
     """
 
     def __init__(self, channels: int, num_races: int = 5):
         super().__init__()
-        self.channel_attn = RaceAwareChannelAttention(channels)
-        self.spatial_attn = ComponentSpatialAttention()
+        self.channel_attn = ChannelAttentionModule(channels)
+        self.spatial_attn = SpatialAttentionModule()
 
-        # Stage 3  was receiving ZERO gradient before Gap #1 fix
         self.race_modulation = nn.Sequential(
             nn.Linear(num_races, channels),
             nn.ReLU(inplace=True),
@@ -261,117 +310,103 @@ class AdaptiveComponentAttention(nn.Module):
 
     def forward(self, x: torch.Tensor,
                 race_features: Optional[torch.Tensor] = None) -> torch.Tensor:
-        # Stage 1: channel attention
         x = self.channel_attn(x)
-
-        # Stage 2: spatial attention
         x = self.spatial_attn(x)
 
-        # Stage 3: race modulation  NOW active (Gap #1 fix)
         if race_features is not None:
-            race_mod = self.race_modulation(race_features)    # [B, channels]
-            race_mod = race_mod.unsqueeze(-1).unsqueeze(-1)    # [B, channels, 1, 1]
-            x        = x * race_mod                            # broadcast over H, W
+            race_mod = self.race_modulation(race_features)        # [B, C]
+            race_mod = race_mod.unsqueeze(-1).unsqueeze(-1)        # [B, C, 1, 1]
+            x        = x * race_mod
 
         return x
 
 
 # ============================================================================
-# SECTION 3  GAP #1 FIX: RaceAwareDecoderBlock
+# SECTION 3  Race-Guided Decoder Block
 # ============================================================================
 
-class RaceAwareDecoderBlock(nn.Module):
+class RaceGuidedDecoderBlock(nn.Module):
     """
-    Custom decoder block that correctly passes race_probs to
-    AdaptiveComponentAttention at every decoder scale.
+    Race-conditioned decoder block for progressive feature upsampling.
 
-    GAP #1 FIX  replaces _make_upsample_block factory method
-    ----------------------------------------------------------
-    BEFORE (_make_upsample_block):
-        return nn.Sequential(
-            ConvBNReLU(in_channels, out_channels, 3, 1, 1),
-            AdaptiveComponentAttention(out_channels, num_races),  ? gets x only
-            ConvBNReLU(out_channels, out_channels, 3, 1, 1)
-        )
-        nn.Sequential calls each module as module(x)  one argument.
-        AdaptiveComponentAttention.forward(x, race_features=None) was always
-        called with race_features=None ? race_modulation was dead.
+    Each block applies two ConvBNReLU transformations interleaved with a
+    ``DualPathAttentionModule`` that receives the race probability vector:
 
-    AFTER (RaceAwareDecoderBlock):
-        forward(x, race_probs) explicitly calls self.attn(x, race_probs).
-        race_modulation is now called with actual race probabilities.
+        H = ConvBNReLU_{C_in → C_out}(F_in)
+        H = DualPathAttentionModule(H, p_r)
+        H = ConvBNReLU_{C_out → C_out}(H)
 
-    STRUCTURE (identical to original  same 3 ops, new calling convention):
-        ConvBNReLU(in_channels ? out_channels)
-        AdaptiveComponentAttention(out_channels)  ? race_probs passed here
-        ConvBNReLU(out_channels ? out_channels)
+    Instantiated four times within ``ProgressiveSegDecoder`` at spatial
+    scales H/16, H/8, H/4, and H/2, ensuring that the race prior actively
+    conditions feature refinement at every decoding resolution.
 
-    ARGS:
-        x          : [B, in_channels,  H, W]
-        race_probs : [B, num_races]   race probability distribution
+    Args:
+        in_channels  (int): Input channel count C_in.
+        out_channels (int): Output channel count C_out.
+        num_races    (int): Race distribution dimensionality R.
 
-    RETURNS:
-        [B, out_channels, H, W]
+    Args (forward):
+        x          (Tensor): Input features ∈ ℝ^{B×C_in×H'×W'}.
+        race_probs (Tensor): Race probabilities p_r ∈ ℝ^{B×R}, or None.
+
+    Returns:
+        Tensor: Decoded features ∈ ℝ^{B×C_out×H'×W'}.
     """
 
     def __init__(self, in_channels: int, out_channels: int, num_races: int):
         super().__init__()
         self.conv1 = ConvBNReLU(in_channels, out_channels, 3, 1, 1)
-        self.attn  = AdaptiveComponentAttention(out_channels, num_races)
+        self.attn  = DualPathAttentionModule(out_channels, num_races)
         self.conv2 = ConvBNReLU(out_channels, out_channels, 3, 1, 1)
 
     def forward(self, x: torch.Tensor,
                 race_probs: Optional[torch.Tensor] = None) -> torch.Tensor:
         x = self.conv1(x)
-        x = self.attn(x, race_probs)    # ? race_probs explicitly passed
+        x = self.attn(x, race_probs)
         x = self.conv2(x)
         return x
 
 
 # ============================================================================
-# SECTION 4  GAP #2 FIX: ComponentSkipFusion
+# SECTION 4  Multi-Path Skip Fusion
 # ============================================================================
 
-class ComponentSkipFusion(nn.Module):
+class MultiPathSkipFusion(nn.Module):
     """
-    Fuses ComponentFeatureEncoder output (comp_feat) into the decoder
-    at the H/2 scale as a skip connection.
+    Skip-connection fusion of multi-scale component features into the decoder.
 
-    GAP #2 FIX  makes comp_feat contribute to segmentation output
-    --------------------------------------------------------------
-    BEFORE: comp_feat = self.component_encoder(x) was computed in
-            RaceSegNet.forward() and then discarded. ~1.4M parameters
-            (scale1, scale2, scale3, fusion) received zero gradient.
-            DDP required find_unused_parameters=True because of this.
+    Integrates the full-resolution component feature map
+    F_comp ∈ ℝ^{B×C_comp×H×W} produced by ``MultiScaleComponentEncoder``
+    into the decoder at the H/2 scale via a learnable downsampling and
+    channel-wise concatenation:
 
-    AFTER:  comp_feat is passed into ProgressiveDecoder and fused here,
-            after up4 and before final_conv. Gradient flows back through:
-                final_conv
-                ? comp_skip_fusion.fusion
-                ? comp_skip_fusion.comp_downsample
-                ? ComponentFeatureEncoder.fusion
-                ? scale1 (3×3 branch) / scale2 (5×5 branch) / scale3 (7×7 branch)
+        F_down = ConvBNReLU_{stride=2}( F_comp )  ∈ ℝ^{B×C_comp×H/2×W/2}
+        F_fused = ConvBNReLU( [ F_down ; F_dec ] )  ∈ ℝ^{B×C_out×H/2×W/2},
 
-    WHY H/2 SCALE:
-        comp_feat is at full resolution [B, 128, H, W].
-        After up4 the decoder is at [B, 64, H/2, W/2].
-        Fusing at H/2 preserves fine-detail information (lip edges, eyebrow
-        texture, ear boundary) at the highest resolution available before
-        the final prediction, where it is most useful.
+    where [·;·] denotes channel concatenation, F_dec ∈ ℝ^{B×C_dec×H/2×W/2}
+    is the decoder feature map at H/2, and the fusion block is followed by
+    a second ConvBNReLU to mix the concatenated representations.
 
-    CHANNEL MATH:
-        comp_feat    : [B, 128, H,   W  ]
-        decoder_feat : [B,  64, H/2, W/2]
-        comp_down    : [B, 128, H/2, W/2]  after stride-2 conv
-        concat       : [B, 192, H/2, W/2]  128 + 64
-        output       : [B,  64, H/2, W/2]  after fusion convs
+    Fusing at H/2 preserves fine-grained component boundary information
+    (eyelid lines, lip edges, ear outlines) at the highest decoder
+    resolution prior to the final prediction.
 
-    ARGS:
-        comp_feat    : [B, comp_channels,    H,   W  ]
-        decoder_feat : [B, decoder_channels, H/2, W/2]
+    Channel dimensions:
+        C_comp = 128,  C_dec = 64,  C_comp + C_dec = 192 → C_out = 64.
 
-    RETURNS:
-        [B, out_channels, H/2, W/2]
+    Args:
+        comp_channels    (int): Channels of the component feature map.
+                                Default: 128.
+        decoder_channels (int): Channels of the decoder feature map.
+                                Default: 64.
+        out_channels     (int): Channels of the fused output. Default: 64.
+
+    Args (forward):
+        comp_feat    (Tensor): F_comp ∈ ℝ^{B×C_comp×H×W}.
+        decoder_feat (Tensor): F_dec  ∈ ℝ^{B×C_dec×H/2×W/2}.
+
+    Returns:
+        Tensor: Fused feature map ∈ ℝ^{B×C_out×H/2×W/2}.
     """
 
     def __init__(self, comp_channels: int = 128,
@@ -379,12 +414,10 @@ class ComponentSkipFusion(nn.Module):
                  out_channels: int = 64):
         super().__init__()
 
-        # Stride-2 conv: brings comp_feat from H×W ? H/2×W/2
         self.comp_downsample = ConvBNReLU(
             comp_channels, comp_channels, 3, stride=2, padding=1
         )
 
-        # Fuse: [comp_channels + decoder_channels] ? out_channels
         self.fusion = nn.Sequential(
             ConvBNReLU(comp_channels + decoder_channels, out_channels, 3, 1, 1),
             ConvBNReLU(out_channels, out_channels, 3, 1, 1)
@@ -392,15 +425,8 @@ class ComponentSkipFusion(nn.Module):
 
     def forward(self, comp_feat: torch.Tensor,
                 decoder_feat: torch.Tensor) -> torch.Tensor:
-        """
-        comp_feat    : [B, 128, H,   W  ]
-        decoder_feat : [B,  64, H/2, W/2]
-        returns      : [B,  64, H/2, W/2]
-        """
-        # Downsample comp_feat to match decoder spatial size
-        comp_down = self.comp_downsample(comp_feat)           # [B, 128, H/2, W/2]
+        comp_down = self.comp_downsample(comp_feat)
 
-        # Safety: handle odd input spatial dimensions
         if comp_down.shape[2:] != decoder_feat.shape[2:]:
             comp_down = F.interpolate(
                 comp_down,
@@ -409,33 +435,49 @@ class ComponentSkipFusion(nn.Module):
                 align_corners=True
             )
 
-        # Concatenate along channel dim and fuse
-        fused = torch.cat([comp_down, decoder_feat], dim=1)   # [B, 192, H/2, W/2]
-        return self.fusion(fused)                              # [B,  64, H/2, W/2]
+        fused = torch.cat([comp_down, decoder_feat], dim=1)
+        return self.fusion(fused)
 
 
 # ============================================================================
-# SECTION 5  Backbone: MultiScalePyramid (unchanged)
+# SECTION 5  Backbone: MultiScalePyramidExtractor
 # ============================================================================
 
-class MultiScalePyramid(nn.Module):
+class MultiScalePyramidExtractor(nn.Module):
     """
-    Shared feature pyramid backbone  extracts 4 scales of features.
-    No pretrained weights used  trained from scratch.
+    Shared multi-scale feature pyramid backbone.
 
-    ARCHITECTURE:
-        stem   : [B, 3,    H,    W   ] ? [B, 128,  H/2,  W/2 ]
-                  7×7 stride-2 + 2× 3×3 stride-1
-        stage1 : [B, 128,  H/2,  W/2 ] ? [B, 128,  H/2,  W/2 ]  3× ResBlock(128,128,1)
-        stage2 : [B, 128,  H/2,  W/2 ] ? [B, 256,  H/4,  W/4 ]  4× ResBlock(128?256,2)
-        stage3 : [B, 256,  H/4,  W/4 ] ? [B, 512,  H/8,  W/8 ]  6× ResBlock(256?512,2)
-        stage4 : [B, 512,  H/8,  W/8 ] ? [B, 1024, H/16, W/16]  3× ResBlock(512?1024,2)
+    Extracts hierarchical feature representations at four spatial scales
+    through a stem followed by four residual stages with progressive
+    spatial downsampling:
 
-    RETURNS:
-        feat2  : [B, 128,  H/2,  W/2 ]
-        feat4  : [B, 256,  H/4,  W/4 ]
-        feat8  : [B, 512,  H/8,  W/8 ]
-        feat16 : [B, 1024, H/16, W/16]
+        stem   : Conv_{7×7,s=2} – Conv_{3×3} – Conv_{3×3}
+                 X ∈ ℝ^{B×3×H×W} → F_2 ∈ ℝ^{B×128×H/2×W/2}
+
+        stage1 : 3 × ResidualBlock(128, 128, stride=1)
+                 F_2 → F_2  ∈ ℝ^{B×128×H/2×W/2}
+
+        stage2 : ResidualBlock(128, 256, stride=2) + 3 × ResidualBlock(256, 256)
+                 F_2 → F_4  ∈ ℝ^{B×256×H/4×W/4}
+
+        stage3 : ResidualBlock(256, 512, stride=2) + 5 × ResidualBlock(512, 512)
+                 F_4 → F_8  ∈ ℝ^{B×512×H/8×W/8}
+
+        stage4 : ResidualBlock(512, 1024, stride=2) + 2 × ResidualBlock(1024, 1024)
+                 F_8 → F_16 ∈ ℝ^{B×1024×H/16×W/16}
+
+    All weights are trained from scratch; no pre-trained initialisation
+    is employed.
+
+    Args:
+        in_channels (int): Number of input image channels. Default: 3.
+
+    Returns:
+        Tuple[Tensor, Tensor, Tensor, Tensor]:
+            F_2  ∈ ℝ^{B×128 ×H/2 ×W/2 },
+            F_4  ∈ ℝ^{B×256 ×H/4 ×W/4 },
+            F_8  ∈ ℝ^{B×512 ×H/8 ×W/8 },
+            F_16 ∈ ℝ^{B×1024×H/16×W/16}.
     """
 
     def __init__(self, in_channels: int = 3):
@@ -477,30 +519,49 @@ class MultiScalePyramid(nn.Module):
 
     def forward(self, x: torch.Tensor):
         x      = self.stem(x)
-        feat2  = self.stage1(x)       # [B, 128,  H/2,  W/2 ]
-        feat4  = self.stage2(feat2)   # [B, 256,  H/4,  W/4 ]
-        feat8  = self.stage3(feat4)   # [B, 512,  H/8,  W/8 ]
-        feat16 = self.stage4(feat8)   # [B, 1024, H/16, W/16]
+        feat2  = self.stage1(x)
+        feat4  = self.stage2(feat2)
+        feat8  = self.stage3(feat4)
+        feat16 = self.stage4(feat8)
         return feat2, feat4, feat8, feat16
 
 
 # ============================================================================
-# SECTION 6  RaceFeatureEncoder (unchanged)
+# SECTION 6  RaceAwareEncoder
 # ============================================================================
 
-class RaceFeatureEncoder(nn.Module):
+class RaceAwareEncoder(nn.Module):
     """
-    Dedicated encoder for race-discriminative global features.
+    Race-discriminative global feature encoder.
 
-    ARCHITECTURE:
-        4× ConvBNReLU (stride-2 each) ? global avg pool ? flatten
-        ? race_classifier  : [B, 512] ? [B, num_races]  (logits)
-        ? race_embedding   : [B, num_races] ? [B, 512]  (continuous embedding)
+    Processes the input image X ∈ ℝ^{B×3×H×W} through a lightweight
+    four-stage convolutional encoder followed by global average pooling
+    to produce a compact race descriptor:
 
-    OUTPUTS:
-        race_logits : [B, num_races]   raw logits for CE loss
-        race_probs  : [B, num_races]   softmax probabilities
-        race_embed  : [B, 512]         continuous race embedding vector
+        conv stack : X → z ∈ ℝ^{B×512}  (via 4 × ConvBNReLU, stride=2 each)
+        z = GlobalAvgPool( conv4( conv3( conv2( conv1(X) ) ) ) )
+
+    Two prediction heads are derived from z:
+
+        Race logits:
+            l_r = W_2 · dropout( ReLU( W_1 · z ) )  ∈ ℝ^{B×R}
+
+        Race embedding (continuous):
+            e_r = W_4 · ReLU( W_3 · softmax(l_r) )  ∈ ℝ^{B×512}
+
+    The race embedding e_r is broadcast over spatial dimensions and
+    projected to each pyramid scale within ``M2PHFE.forward`` before
+    being passed to ``HierarchicalGatedFusion``.
+
+    Args:
+        in_channels (int): Number of input channels. Default: 3.
+        num_races   (int): Number of racial categories R. Default: 5.
+
+    Returns:
+        Tuple[Tensor, Tensor, Tensor]:
+            l_r ∈ ℝ^{B×R}   — raw race classification logits,
+            p_r ∈ ℝ^{B×R}   — race probability distribution (softmax of l_r),
+            e_r ∈ ℝ^{B×512} — continuous race embedding vector.
     """
 
     def __init__(self, in_channels: int = 3, num_races: int = 5):
@@ -532,44 +593,49 @@ class RaceFeatureEncoder(nn.Module):
         x           = self.conv3(x)
         x           = self.conv4(x)
 
-        race_feat   = self.global_pool(x).flatten(1)     # [B, 512]
-        race_logits = self.race_classifier(race_feat)    # [B, num_races]
-        race_probs  = F.softmax(race_logits, dim=1)      # [B, num_races]
-        race_embed  = self.race_embedding(race_probs)    # [B, 512]
+        race_feat   = self.global_pool(x).flatten(1)
+        race_logits = self.race_classifier(race_feat)
+        race_probs  = F.softmax(race_logits, dim=1)
+        race_embed  = self.race_embedding(race_probs)
 
         return race_logits, race_probs, race_embed
 
 
 # ============================================================================
-# SECTION 7  ComponentFeatureEncoder (unchanged  but NOW used, Gap #2 fix)
+# SECTION 7  MultiScaleComponentEncoder
 # ============================================================================
 
-class ComponentFeatureEncoder(nn.Module):
+class MultiScaleComponentEncoder(nn.Module):
     """
-    Multi-scale fine-detail encoder using 3 parallel kernel branches.
+    Parallel multi-kernel encoder for fine-grained facial component detail.
 
-    GAP #2 FIX  this module is now actually used
-    ----------------------------------------------
-    BEFORE: comp_feat was computed and discarded in RaceSegNet.forward().
-            All parameters here received ZERO gradient.
+    Processes the input image X ∈ ℝ^{B×3×H×W} through three parallel
+    depthwise-separable convolutional branches, each operating at a
+    distinct receptive field size:
 
-    AFTER:  comp_feat flows through ComponentSkipFusion into the decoder.
-            All three scale branches and the fusion layer are now active.
+        φ_1(X) = DWSConv_{3×3}( ConvBNReLU_{3×3}(X) )  ∈ ℝ^{B×64×H×W}
+        φ_2(X) = DWSConv_{5×5}( ConvBNReLU_{5×5}(X) )  ∈ ℝ^{B×64×H×W}
+        φ_3(X) = DWSConv_{7×7}( ConvBNReLU_{7×7}(X) )  ∈ ℝ^{B×64×H×W}
 
-    ARCHITECTURE:
-        scale1 : ConvBNReLU(3?32, k=3) ? DepthwiseSep(32?64, k=3)  ? [B, 64, H, W]
-        scale2 : ConvBNReLU(3?32, k=5) ? DepthwiseSep(32?64, k=5)  ? [B, 64, H, W]
-        scale3 : ConvBNReLU(3?32, k=7) ? DepthwiseSep(32?64, k=7)  ? [B, 64, H, W]
-        cat    : [B, 192, H, W]
-        fusion : ConvBNReLU(192?128, k=1) ? [B, 128, H, W]
+    The three branch outputs are concatenated along the channel axis and
+    projected to a 128-channel representation via a 1×1 convolution:
 
-    WHY THREE SCALES:
-        3×3 ? fine edges (lip boundary, eyelid lines)
-        5×5 ? medium texture (eyebrow shape, iris detail)
-        7×7 ? broader component shape (ear outline, nose profile)
+        F_comp = ConvBNReLU_{1×1}( [φ_1(X); φ_2(X); φ_3(X)] )
+                 ∈ ℝ^{B×128×H×W}
 
-    OUTPUT:
-        [B, 128, H, W]   full input resolution, rich multi-scale detail
+    The three kernel scales capture complementary structural cues:
+        3×3 — fine edges (lip boundaries, eyelid lines),
+        5×5 — medium texture (eyebrow shape, iris detail),
+        7×7 — broader component contours (ear outline, nose profile).
+
+    F_comp is subsequently fused into the decoder at H/2 resolution via
+    ``MultiPathSkipFusion``.
+
+    Args:
+        in_channels (int): Number of input channels. Default: 3.
+
+    Returns:
+        Tensor: F_comp ∈ ℝ^{B×128×H×W}.
     """
 
     def __init__(self, in_channels: int = 3):
@@ -593,41 +659,61 @@ class ComponentFeatureEncoder(nn.Module):
         self.fusion = ConvBNReLU(192, 128, 1, 1, 0)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        feat1 = self.scale1(x)                            # [B,  64, H, W]
-        feat2 = self.scale2(x)                            # [B,  64, H, W]
-        feat3 = self.scale3(x)                            # [B,  64, H, W]
-        feat  = torch.cat([feat1, feat2, feat3], dim=1)   # [B, 192, H, W]
-        feat  = self.fusion(feat)                         # [B, 128, H, W]
+        feat1 = self.scale1(x)
+        feat2 = self.scale2(x)
+        feat3 = self.scale3(x)
+        feat  = torch.cat([feat1, feat2, feat3], dim=1)
+        feat  = self.fusion(feat)
         return feat
 
 
 # ============================================================================
-# SECTION 8  HierarchicalRaceComponentFusion (unchanged)
+# SECTION 8  HierarchicalGatedFusion
 # ============================================================================
 
-class HierarchicalRaceComponentFusion(nn.Module):
+class HierarchicalGatedFusion(nn.Module):
     """
-    Novel gated fusion of race embedding and pyramid features at each scale.
+    Gated hierarchical fusion of race embedding and pyramid features.
 
-    MECHANISM:
-        1. Project race_feat and comp_feat to out_channels
-        2. Learn independent gates for each stream (sigmoid)
-        3. Gated sum: race_feat×gate_r + comp_feat×gate_c
-        4. Apply AdaptiveComponentAttention with race_probs
-        5. Refine with 2× ConvBNReLU
+    Given a spatially broadcast race feature map
+    T_r ∈ ℝ^{B×C_r×H'×W'} and a backbone pyramid feature map
+    T_p ∈ ℝ^{B×C_p×H'×W'} at a common spatial scale, the module
+    computes a gate-weighted sum followed by adaptive dual-path attention:
 
-    NOTE: The AdaptiveComponentAttention here is called with race_probs
-          directly (not inside nn.Sequential), so race modulation was
-          already active at this stage. Gap #1 fix applies to the
-          ProgressiveDecoder path, not here.
+        Step 1 — Independent projection to a common channel width C_out:
+            V_r = ReLU( BN( Conv_{1×1}(T_r) ) )  ∈ ℝ^{B×C_out×H'×W'}
+            V_p = ReLU( BN( Conv_{1×1}(T_p) ) )  ∈ ℝ^{B×C_out×H'×W'}
 
-    ARGS:
-        race_feat  : [B, race_channels,  H', W']
-        comp_feat  : [B, comp_channels,  H', W']  (pyramid feature at this scale)
-        race_probs : [B, num_races]
+        Step 2 — Learnable per-stream sigmoid gates:
+            G_r = σ( Conv_{1×1}(V_r) )  ∈ ℝ^{B×C_out×H'×W'}
+            G_p = σ( Conv_{1×1}(V_p) )  ∈ ℝ^{B×C_out×H'×W'}
 
-    RETURNS:
-        [B, out_channels, H', W']
+        Step 3 — Gated fusion:
+            F = V_r ⊙ G_r + V_p ⊙ G_p  ∈ ℝ^{B×C_out×H'×W'}
+
+        Step 4 — Race-conditioned attention refinement:
+            F = DualPathAttentionModule(F, p_r)
+
+        Step 5 — Two-stage convolutional refinement:
+            F_out = ConvBNReLU( ConvBNReLU(F) )  ∈ ℝ^{B×C_out×H'×W'}
+
+    This module is instantiated at four pyramid scales (H/16, H/8, H/4, H/2)
+    within ``M2PHFE``, producing hierarchically fused feature maps that
+    encode both global race identity and local structural information.
+
+    Args:
+        race_channels (int): Channel count C_r of the race feature map.
+        comp_channels (int): Channel count C_p of the pyramid feature map.
+        out_channels  (int): Output channel count C_out.
+        num_races     (int): Race distribution dimensionality R. Default: 5.
+
+    Args (forward):
+        race_feat  (Tensor): T_r ∈ ℝ^{B×C_r×H'×W'}.
+        comp_feat  (Tensor): T_p ∈ ℝ^{B×C_p×H'×W'}.
+        race_probs (Tensor): p_r ∈ ℝ^{B×R}, or None.
+
+    Returns:
+        Tensor: F_out ∈ ℝ^{B×C_out×H'×W'}.
     """
 
     def __init__(self, race_channels: int, comp_channels: int,
@@ -656,7 +742,7 @@ class HierarchicalRaceComponentFusion(nn.Module):
             nn.Sigmoid()
         )
 
-        self.fusion_attn = AdaptiveComponentAttention(out_channels, num_races)
+        self.fusion_attn = DualPathAttentionModule(out_channels, num_races)
 
         self.refine = nn.Sequential(
             ConvBNReLU(out_channels, out_channels, 3, 1, 1),
@@ -680,56 +766,64 @@ class HierarchicalRaceComponentFusion(nn.Module):
 
 
 # ============================================================================
-# SECTION 9  GAP #1+#2 FIX: ProgressiveDecoder
+# SECTION 9  ProgressiveSegDecoder
 # ============================================================================
 
-class ProgressiveDecoder(nn.Module):
+class ProgressiveSegDecoder(nn.Module):
     """
-    Progressive decoder with 4 upsampling stages + component skip fusion.
+    Progressive segmentation decoder with four bilinear upsampling stages.
 
-    GAP #1 FIX  RaceAwareDecoderBlock at every stage
-    --------------------------------------------------
-    BEFORE: self.up1/up2/up3/up4 were nn.Sequential blocks built by
-            _make_upsample_block(). AdaptiveComponentAttention inside
-            each block never received race_probs ? race_modulation dead.
+    Reconstructs full-resolution segmentation logits from the hierarchically
+    fused feature maps produced by ``M2PHFE``. At each stage, the decoder
+    feature map is bilinearly upsampled, concatenated with the corresponding
+    skip-connected fusion feature, and refined by a ``RaceGuidedDecoderBlock``.
+    After the final upsampling stage, the fine-grained component feature map
+    from ``MultiScaleComponentEncoder`` is integrated via ``MultiPathSkipFusion``
+    before the per-pixel classification head.
 
-    AFTER:  RaceAwareDecoderBlock explicitly calls self.attn(x, race_probs)
-            at every stage. race_modulation is active at all 4 scales.
+    Decoder flow (spatial resolution ↑, channel depth ↓):
 
-    GAP #2 FIX  ComponentSkipFusion after up4
-    -------------------------------------------
-    BEFORE: forward(features, race_probs)  no comp_feat argument.
-    AFTER:  forward(features, comp_feat, race_probs)  comp_feat is fused
-            via ComponentSkipFusion after up4 and before final_conv.
+        F_16 ∈ ℝ^{B×512 ×H/16×W/16}
+        → RaceGuidedDecoderBlock₁  → ℝ^{B×512×H/16}
+        → bilinear ↑ + cat(F_8)    → ℝ^{B×768×H/8}
+        → RaceGuidedDecoderBlock₂  → ℝ^{B×256×H/8}
+        → bilinear ↑ + cat(F_4)    → ℝ^{B×384×H/4}
+        → RaceGuidedDecoderBlock₃  → ℝ^{B×128×H/4}
+        → bilinear ↑ + cat(F_2)    → ℝ^{B×192×H/2}
+        → RaceGuidedDecoderBlock₄  → ℝ^{B×64 ×H/2}
+        → MultiPathSkipFusion       → ℝ^{B×64 ×H/2}
+        → classification head       → ℝ^{B×C×H/2}
 
-    DECODER FLOW:
-        feat16 [B,512,H/16,W/16]
-            ? up1(race_probs) ? [B,512,H/16]
-            ? upsample + cat(feat8) ? [B,1024,H/8]
-            ? up2(race_probs) ? [B,256,H/8]
-            ? upsample + cat(feat4) ? [B,512,H/4]
-            ? up3(race_probs) ? [B,128,H/4]
-            ? upsample + cat(feat2) ? [B,256,H/2]
-            ? up4(race_probs) ? [B,64,H/2]
-            ? comp_skip_fusion(comp_feat) ? [B,64,H/2]   ? GAP #2
-            ? final_conv ? [B,num_classes,H/2]
-            (interpolated to [B,num_classes,H,W] in RaceSegNet.forward)
+    The final output is bilinearly upsampled to full resolution H×W within
+    ``M2PHFE.forward``.
+
+    Args:
+        in_channels_list (List[int]): Channel counts [C_2, C_4, C_8, C_16].
+        out_channels     (int):       Intermediate channel count. Default: 64.
+        num_classes      (int):       Number of segmentation classes C.
+        num_races        (int):       Race distribution dimensionality R.
+
+    Args (forward):
+        features   (List[Tensor]): [F_2, F_4, F_8, F_16] from fusion.
+        comp_feat  (Tensor):       F_comp ∈ ℝ^{B×128×H×W} from component encoder.
+        race_probs (Tensor):       p_r ∈ ℝ^{B×R}, or None.
+
+    Returns:
+        Tensor: Segmentation logits ∈ ℝ^{B×C×H/2×W/2}.
     """
 
     def __init__(self, in_channels_list: List[int], out_channels: int,
                  num_classes: int, num_races: int = 5):
         super().__init__()
 
-        # GAP #1 FIX: RaceAwareDecoderBlock replaces nn.Sequential
-        self.up1 = RaceAwareDecoderBlock(in_channels_list[3],         512, num_races)
-        self.up2 = RaceAwareDecoderBlock(512 + in_channels_list[2],   256, num_races)
-        self.up3 = RaceAwareDecoderBlock(256 + in_channels_list[1],   128, num_races)
-        self.up4 = RaceAwareDecoderBlock(128 + in_channels_list[0],    64, num_races)
+        self.up1 = RaceGuidedDecoderBlock(in_channels_list[3],         512, num_races)
+        self.up2 = RaceGuidedDecoderBlock(512 + in_channels_list[2],   256, num_races)
+        self.up3 = RaceGuidedDecoderBlock(256 + in_channels_list[1],   128, num_races)
+        self.up4 = RaceGuidedDecoderBlock(128 + in_channels_list[0],    64, num_races)
 
-        # GAP #2 FIX: fuse comp_feat skip connection after up4
-        self.comp_skip_fusion = ComponentSkipFusion(
-            comp_channels=128,      # ComponentFeatureEncoder output
-            decoder_channels=64,    # up4 output
+        self.comp_skip_fusion = MultiPathSkipFusion(
+            comp_channels=128,
+            decoder_channels=64,
             out_channels=64
         )
 
@@ -742,82 +836,86 @@ class ProgressiveDecoder(nn.Module):
     def forward(self, features: List[torch.Tensor],
                 comp_feat: torch.Tensor,
                 race_probs: Optional[torch.Tensor] = None) -> torch.Tensor:
-        """
-        ARGS:
-            features   : [fused2, fused4, fused8, fused16]
-                          fused2  [B,  64, H/2,  W/2 ]
-                          fused4  [B, 128, H/4,  W/4 ]
-                          fused8  [B, 256, H/8,  W/8 ]
-                          fused16 [B, 512, H/16, W/16]
-            comp_feat  : [B, 128, H, W]   fine-detail component features
-            race_probs : [B, num_races]   race probability distribution
-
-        RETURNS:
-            [B, num_classes, H/2, W/2]
-        """
         feat2, feat4, feat8, feat16 = features
 
-        # -- Stage 1: H/16 ----------------------------------------------------
-        x = self.up1(feat16, race_probs)                               # [B, 512, H/16, W/16]
+        x = self.up1(feat16, race_probs)
         x = F.interpolate(x, size=feat8.shape[2:],
                           mode='bilinear', align_corners=True)
-        x = torch.cat([x, feat8], dim=1)                               # [B, 768, H/8,  W/8 ]
+        x = torch.cat([x, feat8], dim=1)
 
-        # -- Stage 2: H/8 -----------------------------------------------------
-        x = self.up2(x, race_probs)                                    # [B, 256, H/8,  W/8 ]
+        x = self.up2(x, race_probs)
         x = F.interpolate(x, size=feat4.shape[2:],
                           mode='bilinear', align_corners=True)
-        x = torch.cat([x, feat4], dim=1)                               # [B, 384, H/4,  W/4 ]
+        x = torch.cat([x, feat4], dim=1)
 
-        # -- Stage 3: H/4 ---------------------------??-------------------------
-        x = self.up3(x, race_probs)                                    # [B, 128, H/4,  W/4 ]
+        x = self.up3(x, race_probs)
         x = F.interpolate(x, size=feat2.shape[2:],
                           mode='bilinear', align_corners=True)
-        x = torch.cat([x, feat2], dim=1)                               # [B, 192, H/2,  W/2 ]
+        x = torch.cat([x, feat2], dim=1)
 
-        # -- Stage 4: H/2 -----------------------------------------------------
-        x = self.up4(x, race_probs)                                    # [B,  64, H/2,  W/2 ]
+        x = self.up4(x, race_probs)
+        x = self.comp_skip_fusion(comp_feat, x)
 
-        # -- GAP #2 FIX: fuse fine-detail component features ------------------
-        x = self.comp_skip_fusion(comp_feat, x)                        # [B,  64, H/2,  W/2 ]
-
-        # -- Final prediction -------------------------------------------------
-        out = self.final_conv(x)                                       # [B, num_classes, H/2, W/2]
+        out = self.final_conv(x)
         return out
 
 
 # ============================================================================
-# SECTION 10  Main RaceSegNet Architecture (Phase 1 Fixed)
+# SECTION 10  M2PHFE: Full Architecture
 # ============================================================================
 
-class RaceSegNet(nn.Module):
+class M2PHFE(nn.Module):
     """
-    RaceSegNet: Race-specific facial component segmentation.
-    Phase 1 Fixed  both Gap #1 and Gap #2 resolved.
+    M2PHFE: Multi-scale Multi-Pathway Hierarchical Feature Extraction
+    for Race-Aware Facial Component Parsing.
 
-    THREE ACTIVE PATHWAYS:
-        1. Pyramid pathway        MultiScalePyramid (4 scales)
-        2. Race pathway           RaceFeatureEncoder ? race_probs + race_embed
-        3. Component pathway      ComponentFeatureEncoder ? comp_feat [GAP #2 FIX]
+    M2PHFE addresses the task of dense semantic segmentation of facial
+    components under racial diversity by jointly modelling race identity
+    and component structure through three concurrent pathways:
 
-    FUSION:
-        Race embed broadcast ? HierarchicalRaceComponentFusion at 4 scales
-        ? fused16, fused8, fused4, fused2
+    Pathway 1 — Multi-scale pyramid (``MultiScalePyramidExtractor``):
+        Produces hierarchical feature maps at four scales
+        (H/2, H/4, H/8, H/16) capturing progressively abstract semantic
+        information from coarse structure to fine texture.
 
-    DECODING:
-        ProgressiveDecoder with RaceAwareDecoderBlocks [GAP #1 FIX]
-        + ComponentSkipFusion at H/2 scale [GAP #2 FIX]
+    Pathway 2a — Race-aware encoding (``RaceAwareEncoder``):
+        Derives a race probability distribution p_r ∈ ℝ^{B×R} and a
+        continuous race embedding e_r ∈ ℝ^{B×512} from the input image.
 
-    OUTPUTS (dict):
-        seg         : [B, num_classes, H, W]   main segmentation logits
-        aux16       : [B, num_classes, H, W]   deep supervision at 1/16
-        aux8        : [B, num_classes, H, W]   deep supervision at 1/8
-        race_logits : [B, num_races]            race classification logits
-        race_probs  : [B, num_races]            race probability distribution
+    Pathway 2b — Multi-scale component encoding (``MultiScaleComponentEncoder``):
+        Captures fine-grained facial component detail at full resolution
+        using parallel 3×3, 5×5, and 7×7 depthwise-separable branches,
+        producing F_comp ∈ ℝ^{B×128×H×W}.
 
-    TRAINING NOTE:
-        Set find_unused_parameters=False in DDP after Phase 1 fix.
-        All parameters now participate in forward pass.
+    Hierarchical fusion (``HierarchicalGatedFusion`` × 4):
+        The race embedding e_r is projected and spatially broadcast to
+        each pyramid scale. At each scale the race signal and pyramid
+        features are combined via a learned gating mechanism:
+
+            F̃_s = HierarchicalGatedFusion( e_r^{(s)}, F_s, p_r ),
+                  s ∈ {16, 8, 4, 2}
+
+    Progressive decoding (``ProgressiveSegDecoder``):
+        Race-conditioned upsampling recovers full-resolution predictions
+        from the fused multi-scale representations.  F_comp is integrated
+        at the H/2 scale via ``MultiPathSkipFusion``.
+
+    Deep supervision:
+        Auxiliary prediction heads at 1/16 and 1/8 scales supply
+        additional gradient signal during training.
+
+    Network outputs:
+        seg         ∈ ℝ^{B×C×H×W}  — main segmentation logits
+        aux16       ∈ ℝ^{B×C×H×W}  — deep supervision at 1/16
+        aux8        ∈ ℝ^{B×C×H×W}  — deep supervision at 1/8
+        race_logits ∈ ℝ^{B×R}       — race classification logits
+        race_probs  ∈ ℝ^{B×R}       — race probability distribution
+
+    Args:
+        num_classes  (int): Total number of segmentation classes C.
+                            Default: 55.  Set to 56 to include background.
+        num_races    (int): Number of racial categories R. Default: 5.
+        in_channels  (int): Number of input image channels. Default: 3.
     """
 
     def __init__(self, num_classes: int = 55, num_races: int = 5,
@@ -827,16 +925,10 @@ class RaceSegNet(nn.Module):
         self.num_classes = num_classes
         self.num_races   = num_races
 
-        # -- Pathway 1: Shared backbone ----------------------------------------
-        self.pyramid           = MultiScalePyramid(in_channels)
+        self.pyramid           = MultiScalePyramidExtractor(in_channels)
+        self.race_encoder      = RaceAwareEncoder(in_channels, num_races)
+        self.component_encoder = MultiScaleComponentEncoder(in_channels)
 
-        # -- Pathway 2: Race pathway -------------------------------------------
-        self.race_encoder      = RaceFeatureEncoder(in_channels, num_races)
-
-        # -- Pathway 3: Component pathway [GAP #2 FIX  now used] -------------
-        self.component_encoder = ComponentFeatureEncoder(in_channels)
-
-        # -- Race embedding projections (per scale) ----------------------------
         self.race_proj16 = nn.Sequential(
             nn.Linear(512, 1024), nn.ReLU(inplace=True)
         )
@@ -850,76 +942,58 @@ class RaceSegNet(nn.Module):
             nn.Linear(512, 128),  nn.ReLU(inplace=True)
         )
 
-        # -- Hierarchical race-pyramid fusion (4 scales) -----------------------
-        self.fusion16 = HierarchicalRaceComponentFusion(1024, 1024, 512, num_races)
-        self.fusion8  = HierarchicalRaceComponentFusion(512,  512,  256, num_races)
-        self.fusion4  = HierarchicalRaceComponentFusion(256,  256,  128, num_races)
-        self.fusion2  = HierarchicalRaceComponentFusion(128,  128,   64, num_races)
+        self.fusion16 = HierarchicalGatedFusion(1024, 1024, 512, num_races)
+        self.fusion8  = HierarchicalGatedFusion(512,  512,  256, num_races)
+        self.fusion4  = HierarchicalGatedFusion(256,  256,  128, num_races)
+        self.fusion2  = HierarchicalGatedFusion(128,  128,   64, num_races)
 
-        # -- Decoder [GAP #1 + #2 FIX] -----------------------------------------
-        self.decoder = ProgressiveDecoder(
+        self.decoder = ProgressiveSegDecoder(
             in_channels_list=[64, 128, 256, 512],
             out_channels=64,
             num_classes=num_classes,
             num_races=num_races
         )
 
-        # -- Auxiliary heads for deep supervision ------------------------------
         self.aux_head16 = nn.Conv2d(512, num_classes, 1)
         self.aux_head8  = nn.Conv2d(256, num_classes, 1)
 
     def forward(self, x: torch.Tensor) -> dict:
         B, _, H, W = x.shape
 
-        # -- Backbone: 4-scale feature pyramid ------???-------------------------
         feat2, feat4, feat8, feat16 = self.pyramid(x)
-        # feat2  : [B, 128,  H/2,  W/2 ]
-        # feat4  : [B, 256,  H/4,  W/4 ]
-        # feat8  : [B, 512,  H/8,  W/8 ]
-        # feat16 : [B, 1024, H/16, W/16]
 
-        # -- Race pathway ------------------------------------------------------
         race_logits, race_probs, race_embed = self.race_encoder(x)
-        # race_logits : [B, num_races]
-        # race_probs  : [B, num_races]
-        # race_embed  : [B, 512]
 
-        # -- Component pathway [GAP #2 FIX: comp_feat now passed to decoder] --
-        comp_feat = self.component_encoder(x)    # [B, 128, H, W]
+        comp_feat = self.component_encoder(x)
 
-        # -- Multi-scale race-pyramid fusion -----------------------------------
-        # Broadcast race embedding to each spatial scale via expand()
         race_feat16 = (self.race_proj16(race_embed)
                        .unsqueeze(-1).unsqueeze(-1)
                        .expand(-1, -1, feat16.shape[2], feat16.shape[3]))
-        fused16 = self.fusion16(race_feat16, feat16, race_probs)  # [B, 512,  H/16, W/16]
+        fused16 = self.fusion16(race_feat16, feat16, race_probs)
 
         race_feat8  = (self.race_proj8(race_embed)
                        .unsqueeze(-1).unsqueeze(-1)
                        .expand(-1, -1, feat8.shape[2], feat8.shape[3]))
-        fused8  = self.fusion8(race_feat8,  feat8,  race_probs)   # [B, 256,  H/8,  W/8 ]
+        fused8  = self.fusion8(race_feat8,  feat8,  race_probs)
 
         race_feat4  = (self.race_proj4(race_embed)
                        .unsqueeze(-1).unsqueeze(-1)
                        .expand(-1, -1, feat4.shape[2], feat4.shape[3]))
-        fused4  = self.fusion4(race_feat4,  feat4,  race_probs)   # [B, 128,  H/4,  W/4 ]
+        fused4  = self.fusion4(race_feat4,  feat4,  race_probs)
 
         race_feat2  = (self.race_proj2(race_embed)
                        .unsqueeze(-1).unsqueeze(-1)
                        .expand(-1, -1, feat2.shape[2], feat2.shape[3]))
-        fused2  = self.fusion2(race_feat2,  feat2,  race_probs)   # [B,  64,  H/2,  W/2 ]
+        fused2  = self.fusion2(race_feat2,  feat2,  race_probs)
 
-        # -- Decode [GAP #1 FIX: race_probs active] [GAP #2 FIX: comp_feat used]
         seg_out = self.decoder(
             features=[fused2, fused4, fused8, fused16],
-            comp_feat=comp_feat,      # GAP #2: fine-detail skip connection
-            race_probs=race_probs     # GAP #1: race modulation at every stage
+            comp_feat=comp_feat,
+            race_probs=race_probs
         )
         seg_out = F.interpolate(seg_out, size=(H, W),
                                 mode='bilinear', align_corners=True)
-        # seg_out : [B, num_classes, H, W]
 
-        # -- Auxiliary outputs for deep supervision ----------------------------
         aux_out16 = F.interpolate(
             self.aux_head16(fused16), size=(H, W),
             mode='bilinear', align_corners=True
@@ -930,21 +1004,24 @@ class RaceSegNet(nn.Module):
         )
 
         return {
-            'seg':         seg_out,     # [B, num_classes, H, W]
-            'aux16':       aux_out16,   # [B, num_classes, H, W]
-            'aux8':        aux_out8,    # [B, num_classes, H, W]
-            'race_logits': race_logits, # [B, num_races]
-            'race_probs':  race_probs   # [B, num_races]
+            'seg':         seg_out,
+            'aux16':       aux_out16,
+            'aux8':        aux_out8,
+            'race_logits': race_logits,
+            'race_probs':  race_probs
         }
 
     def predict(self, x: torch.Tensor):
         """
-        Inference-only forward pass.
-        Returns argmax predictions  no logits.
+        Inference-time forward pass returning discrete class predictions.
 
-        RETURNS:
-            seg_pred  : [B, H, W]  integer class labels 0..num_classes-1
-            race_pred : [B]        integer race labels  0..num_races-1
+        Args:
+            x (Tensor): Input image batch ∈ ℝ^{B×3×H×W}.
+
+        Returns:
+            Tuple[Tensor, Tensor]:
+                seg_pred  ∈ ℤ^{B×H×W} — per-pixel class labels,
+                race_pred ∈ ℤ^{B}      — predicted race category per image.
         """
         self.eval()
         with torch.no_grad():
@@ -955,38 +1032,42 @@ class RaceSegNet(nn.Module):
 
 
 # ============================================================================
-# SECTION 11  Factory Function
+# SECTION 11  Factory Function
 # ============================================================================
 
-def racesegnet_base(num_classes: int = 55, num_races: int = 5) -> RaceSegNet:
+def build_m2phfe(num_classes: int = 55, num_races: int = 5) -> M2PHFE:
     """
-    Convenience factory  returns base RaceSegNet with Phase 1 fixes.
-    Pass num_classes=56 when training with explicit background class.
+    Instantiate M2PHFE with default hyperparameters.
+
+    Args:
+        num_classes (int): Total segmentation classes C.
+                           Pass 56 to include an explicit background class.
+        num_races   (int): Number of racial categories R. Default: 5.
+
+    Returns:
+        M2PHFE: Initialised M2PHFE model ready for training or inference.
     """
-    return RaceSegNet(num_classes=num_classes, num_races=num_races)
+    return M2PHFE(num_classes=num_classes, num_races=num_races)
 
 
 # ============================================================================
-# SECTION 12  Verification
+# SECTION 12  Verification
 # ============================================================================
 
 if __name__ == '__main__':
     import sys
 
     print("=" * 70)
-    print("  RaceSegNet  Phase 1 Fix Verification")
-    print("  Gap #1: AdaptiveComponentAttention race modulation")
-    print("  Gap #2: ComponentFeatureEncoder output fused into decoder")
+    print("  M2PHFE Architecture Verification")
+    print("  Multi-scale Multi-Pathway Hierarchical Feature Extraction")
     print("=" * 70)
 
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     print(f"\n  Device: {device}")
 
-    # -- Build model -----------------------------------------------------------
-    model = RaceSegNet(num_classes=56, num_races=5).to(device)
+    model = M2PHFE(num_classes=56, num_races=5).to(device)
     x     = torch.randn(2, 3, 512, 512).to(device)
 
-    # -- Forward pass ----------------------------------------------------------
     print("\n  Running forward pass...")
     outputs = model(x)
 
@@ -998,7 +1079,6 @@ if __name__ == '__main__':
     print(f"    race_logits : {list(outputs['race_logits'].shape)}")
     print(f"    race_probs  : {list(outputs['race_probs'].shape)}")
 
-    # -- Backward pass ---------------------------------------------------------
     print("\n  Running backward pass...")
     loss = (outputs['seg'].mean()         +
             outputs['aux16'].mean()       +
@@ -1006,8 +1086,7 @@ if __name__ == '__main__':
             outputs['race_logits'].mean())
     loss.backward()
 
-    # -- GAP #1 VERIFICATION ---------------------------------------------------
-    print("\n  GAP #1 VERIFICATION  race_modulation gradients:")
+    print("\n  Pathway 2a — race modulation gradients (DualPathAttentionModule):")
     all_pass = True
     for stage_name, block in [('up1', model.decoder.up1),
                                ('up2', model.decoder.up2),
@@ -1016,14 +1095,13 @@ if __name__ == '__main__':
         params     = list(block.attn.race_modulation.parameters())
         grad_ok    = all(p.grad is not None         for p in params)
         nonzero_ok = all(p.grad.abs().sum() > 0     for p in params)
-        status     = "?" if (grad_ok and nonzero_ok) else "?"
+        status     = "PASS" if (grad_ok and nonzero_ok) else "FAIL"
         print(f"    {stage_name}.attn.race_modulation  grad:{grad_ok}  "
-              f"non-zero:{nonzero_ok}  {status}")
+              f"non-zero:{nonzero_ok}  [{status}]")
         if not (grad_ok and nonzero_ok):
             all_pass = False
 
-    # -- GAP #2 VERIFICATION ---------------------------------------------------
-    print("\n  GAP #2 VERIFICATION  ComponentFeatureEncoder gradients:")
+    print("\n  Pathway 2b — MultiScaleComponentEncoder gradients:")
     comp_branches = {
         'scale1': model.component_encoder.scale1,
         'scale2': model.component_encoder.scale2,
@@ -1034,26 +1112,24 @@ if __name__ == '__main__':
         params     = list(branch.parameters())
         grad_ok    = all(p.grad is not None     for p in params)
         nonzero_ok = all(p.grad.abs().sum() > 0 for p in params)
-        status     = "?" if (grad_ok and nonzero_ok) else "?"
+        status     = "PASS" if (grad_ok and nonzero_ok) else "FAIL"
         print(f"    component_encoder.{branch_name:6s}  grad:{grad_ok}  "
-              f"non-zero:{nonzero_ok}  {status}")
+              f"non-zero:{nonzero_ok}  [{status}]")
         if not (grad_ok and nonzero_ok):
             all_pass = False
 
-    # -- ComponentSkipFusion ---------------------------------------------------
-    print("\n  GAP #2 VERIFICATION  ComponentSkipFusion gradients:")
+    print("\n  MultiPathSkipFusion gradients:")
     for sub_name in ['comp_downsample', 'fusion']:
         sub    = getattr(model.decoder.comp_skip_fusion, sub_name)
         params = list(sub.parameters())
         grad_ok    = all(p.grad is not None     for p in params)
         nonzero_ok = all(p.grad.abs().sum() > 0 for p in params)
-        status     = "?" if (grad_ok and nonzero_ok) else "?"
+        status     = "PASS" if (grad_ok and nonzero_ok) else "FAIL"
         print(f"    comp_skip_fusion.{sub_name:16s}  grad:{grad_ok}  "
-              f"non-zero:{nonzero_ok}  {status}")
+              f"non-zero:{nonzero_ok}  [{status}]")
         if not (grad_ok and nonzero_ok):
             all_pass = False
 
-    # -- Parameter count -------------------------------???-----------------------
     total       = sum(p.numel() for p in model.parameters())
     comp_total  = sum(p.numel() for p in model.component_encoder.parameters())
     skip_total  = sum(p.numel() for p in model.decoder.comp_skip_fusion.parameters())
@@ -1063,21 +1139,17 @@ if __name__ == '__main__':
     )
 
     print(f"\n  Parameter counts:")
-    print(f"    Total model                          : {total:>12,}")
-    print(f"    ComponentFeatureEncoder (was dead)   : {comp_total:>12,}")
-    print(f"    ComponentSkipFusion (new)            : {skip_total:>12,}")
-    print(f"    race_modulation ×4 stages (was dead) : {race_mod:>12,}")
-    print(f"    Previously dead params now active    : {comp_total + race_mod:>12,}")
+    print(f"    Total                                : {total:>12,}")
+    print(f"    MultiScaleComponentEncoder           : {comp_total:>12,}")
+    print(f"    MultiPathSkipFusion                  : {skip_total:>12,}")
+    print(f"    DualPathAttentionModule.race_mod × 4 : {race_mod:>12,}")
 
-    # -- Final result ----------------------------------------------------------
     print(f"\n{'='*70}")
     if all_pass:
-        print("  ALL PHASE 1 CHECKS PASSED ?")
-        print("  Gap #1: race_modulation ACTIVE at all 4 decoder scales ?")
-        print("  Gap #2: ComponentFeatureEncoder FUSED into decoder ?")
-        print("\n  TRAINING SCRIPT ACTION REQUIRED:")
-        print("    Change DDP init to: find_unused_parameters=False")
+        print("  ALL VERIFICATION CHECKS PASSED")
+        print("  Race modulation active at all 4 decoder scales.")
+        print("  MultiScaleComponentEncoder fused into ProgressiveSegDecoder.")
     else:
-        print("  SOME CHECKS FAILED ?  review output above")
+        print("  SOME CHECKS FAILED — review output above")
         sys.exit(1)
     print(f"{'='*70}\n")

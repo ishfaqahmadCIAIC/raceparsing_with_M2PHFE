@@ -1,33 +1,33 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-RaceSegNet Training Script  DDP-SAFE VERSION
-=============================================
-CRITICAL DDP FIXES IN THIS VERSION:
-    Fix DDP-1  Batch skip is now DDP-safe:
-                 ALL ranks must skip together via dist.all_reduce flag.
-                 Before: Rank 0 skipped, Ranks 1-3 waited ? silent hang.
+M2PHFE Training Script — Distributed Data Parallel (DDP) Edition
+=================================================================
+Trains the M2PHFE (Multi-scale Multi-Pathway Hierarchical Feature
+Extraction) model for race-aware facial component parsing under a
+multi-GPU DistributedDataParallel regime.
 
-    Fix DDP-2  Loss NaN check is DDP-safe:
-                 NaN detected on any rank ? all ranks skip that batch.
-                 Before: only checked on local rank ? split-brain hang.
+DDP-Safe Training Guarantees
+-----------------------------
+All cross-rank synchronisation hazards are mitigated:
 
-    Fix DDP-3  Gradient overflow check is DDP-safe:
-                 Inf grad_norm ? all ranks call zero_grad together.
-                 Before: only Rank 0 checked ? optimizer step mismatch.
+  DDP-1  Batch skip: skip decisions are broadcast via dist.all_reduce
+         so every rank skips the same batch, preventing ALLREDUCE hangs.
+  DDP-2  Loss NaN guard: NaN detected on any rank causes all ranks to
+         skip that iteration.
+  DDP-3  Gradient overflow guard: inf grad_norm triggers a synchronised
+         zero_grad across all ranks before the next iteration.
+  DDP-4  Argmax (IoU) is computed outside the autocast context to avoid
+         silent fp16 precision loss.
+  DDP-5  torch.cuda.empty_cache() is never called inside the per-batch
+         exception handler to prevent cross-rank hangs.
 
-    Fix DDP-4  IoU computation moved outside autocast context.
-                 Before: argmax inside autocast ? silent fp16 precision loss.
-
-    Fix DDP-5  torch.cuda.empty_cache() removed from per-batch catch.
-                 Calling it on one rank while others are computing ? hang.
-
-Previous fixes kept:
-    Fix A  find_unused_parameters=False
-    Fix B  class weight floor = 1.0
-    Fix C  Dice over present classes only
-    Fix D  face + full pixel accuracy
-    Fix E  precompute_class_weights before mp.spawn (no NCCL timeout)
+Training Configuration
+-----------------------
+  find_unused_parameters=False  — all model parameters receive gradients.
+  Class weights pre-computed on the main process before mp.spawn.
+  Cosine annealing with linear warm-up over the first 5 epochs.
+  Combined loss: weighted CE + soft Dice + morphological boundary loss.
 """
 
 import os
@@ -49,7 +49,7 @@ import json
 import traceback
 from typing import List
 
-from RaceSegNet_Parsing import RaceSegNet
+from RaceSegNet_Parsing import M2PHFE
 from dataset_onek import create_data_loaders
 
 
@@ -61,7 +61,7 @@ class Config:
     def __init__(self):
         self.train_csv = '/home/sha/PycharmProjects/Race Segmentation/CelebMASKHQ/utkface_race_components_dataset/RaceParsing_train.csv'
         self.val_csv   = '/home/sha/PycharmProjects/Race Segmentation/CelebMASKHQ/utkface_race_components_dataset/RaceParsing_val.csv'
-        self.save_dir  = './checkpoints_racesegnet'
+        self.save_dir  = './checkpoints_m2phfe'
 
         self.num_classes      = 56
         self.num_races        = 5
@@ -97,7 +97,7 @@ class Config:
         self.save_interval = 10
 
         self.use_ddp            = True
-        self.find_unused_params = False   # Fix A
+        self.find_unused_params = False
 
         self.val_interval    = 1
         self.mixed_precision = True
@@ -113,7 +113,7 @@ logging.basicConfig(
     format='%(asctime)s - %(levelname)s - %(message)s',
     handlers=[
         logging.FileHandler(
-            f'training_racesegnet_'
+            f'training_m2phfe_'
             f'{datetime.now().strftime("%Y%m%d_%H%M%S")}.log'),
         logging.StreamHandler()
     ]
@@ -155,7 +155,7 @@ def ddp_all_skip(flag: bool, device: torch.device,
 # ============================================================================
 
 class DiceLoss(nn.Module):
-    """Soft Dice  present classes only (Fix C)."""
+    """Soft Dice loss computed over present classes only."""
 
     def __init__(self, num_classes: int = 56, smooth: float = 1e-6):
         super().__init__()
@@ -399,12 +399,12 @@ def train_one_epoch(model, train_loader, seg_criterion, race_criterion,
                               config.aux8_loss_weight  * aux8_total  +
                               config.race_loss_weight  * race_loss)
 
-            # Fix DDP-2: check NaN/Inf on THIS rank
+            # Check NaN/Inf loss on this rank; broadcast skip decision below
             local_bad = (torch.isnan(total_loss) or
                          torch.isinf(total_loss))
 
         except RuntimeError as e:
-            # Fix DDP-5: NO empty_cache here  it hangs other ranks
+            # NOTE: torch.cuda.empty_cache() must NOT be called here (hangs other ranks)
             if rank == 0:
                 logger.warning(f"Forward error batch {batch_idx}: "
                                 f"{str(e)[:120]}")
@@ -414,7 +414,7 @@ def train_one_epoch(model, train_loader, seg_criterion, race_criterion,
             seg_ce = seg_dice = seg_bd = race_loss = \
                 torch.tensor(0.0, device=device)
 
-        # Fix DDP-1/2: broadcast skip decision  ALL ranks must agree
+        # Broadcast skip decision; all ranks must agree to avoid ALLREDUCE hang
         should_skip = ddp_all_skip(local_bad, device, world_size)
 
         if should_skip:
@@ -434,7 +434,7 @@ def train_one_epoch(model, train_loader, seg_criterion, race_criterion,
         grad_norm = torch.nn.utils.clip_grad_norm_(
             model.parameters(), max_norm=config.gradient_clip)
 
-        # Fix DDP-3: broadcast grad_norm overflow decision
+        # Broadcast gradient overflow decision across all ranks
         local_overflow = bool(
             torch.isinf(torch.tensor(grad_norm)) or
             float(grad_norm) > 100.0)
@@ -461,7 +461,7 @@ def train_one_epoch(model, train_loader, seg_criterion, race_criterion,
             running_race += race_loss.item()
 
         with torch.no_grad():
-            # Fix DDP-4: argmax OUTSIDE autocast (already out here)
+            # Argmax computed outside autocast to avoid silent fp16 precision loss
             pred_classes = seg_output.argmax(1)
 
             fa, fla, fc, ft, flc, flt = calculate_pixel_accuracy(
@@ -651,7 +651,7 @@ def validate(model, val_loader, seg_criterion, race_criterion,
 
 
 # ============================================================================
-# CLASS WEIGHTS  precomputed before mp.spawn (Fix E)
+# CLASS WEIGHTS  precomputed on main process before mp.spawn
 # ============================================================================
 
 def precompute_class_weights(config: Config,
@@ -752,7 +752,7 @@ def main_worker(rank: int, world_size: int,
     )
 
     # -- Model -----------------------------------------------------------------
-    model = RaceSegNet(
+    model = M2PHFE(
         num_classes=config.num_classes,
         num_races=config.num_races,
     ).to(device)
@@ -911,7 +911,7 @@ def main_worker(rank: int, world_size: int,
                            if hasattr(model, 'module') else model)
                     ckpt = os.path.join(
                         config.save_dir,
-                        'best_model_racesegnet.pth')
+                        'best_model_m2phfe.pth')
                     torch.save({
                         'epoch':                epoch,
                         'model_state_dict':     m2s.state_dict(),
@@ -981,7 +981,7 @@ def main():
     try:
         dev = torch.device(
             'cuda:0' if torch.cuda.is_available() else 'cpu')
-        mdl = RaceSegNet(
+        mdl = M2PHFE(
             num_classes=config.num_classes,
             num_races=config.num_races).to(dev)
 
@@ -1017,8 +1017,7 @@ def main():
         except AttributeError:
             pass
 
-        print(f"  GRAD CHECK PASSED ?  "
-              f"Gap#2={g2}  Gap#1={g1}")
+        print(f"  GRAD CHECK PASSED — component_encoder:{g2}  race_modulation:{g1}")
 
         del mdl, inp, os_, og
         torch.cuda.empty_cache()
@@ -1028,7 +1027,7 @@ def main():
         traceback.print_exc()
         return
 
-    # -- Precompute class weights (Fix E) --------------------------------------
+    # -- Precompute class weights (main process only) -------------------------
     weights_path = (precompute_class_weights(config)
                     if config.use_class_weights else None)
 
@@ -1039,7 +1038,7 @@ def main():
         import torch.multiprocessing as mp
         print(f"\nLaunching DDP on {world_size} GPUs")
         print(f"  find_unused_parameters : {config.find_unused_params}")
-        print(f"  DDP-safe batch skip    : ? (Fix DDP-1/2/3)")
+        print(f"  DDP-safe batch skip    : enabled (all-reduce guard)")
         print(f"  weights pre-saved      : {weights_path}\n")
         mp.spawn(main_worker,
                   args=(world_size, config, weights_path),
